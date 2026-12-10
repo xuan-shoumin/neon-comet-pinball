@@ -36,18 +36,19 @@ function polylineToSegments(points) {
 }
 
 // The table's outer boundary, clockwise from the top of the plunger lane: the top arc
-// (an ellipse) sweeps left over the playfield, the left wall runs down, and the two sloped
-// guides funnel the ball toward the flippers.
+// (an ellipse) sweeps left over the playfield, the left wall runs down to the bottom,
+// and the two sloped guides funnel the ball toward the flippers. Both side walls run
+// to the bottom so a ball that slips past a flipper drains instead of leaving the table.
 const TOP_ARC = arcPoints(450, 330, 410, 240, -180, 0, 6);
 export const WALLS = [
   // Plunger lane: right wall and floor.
-  { x1: 860, y1: 90, x2: 860, y2: 1150 },
+  { x1: 860, y1: 90, x2: 860, y2: 1280 },
   { x1: 810, y1: 1150, x2: 860, y2: 1150 },
   // Plunger lane divider: the ball exits over its top into the playfield.
   { x1: 810, y1: 420, x2: 810, y2: 900 },
-  // Top arc, then the left wall.
+  // Top arc, then the left wall, all the way to the bottom.
   ...polylineToSegments(TOP_ARC),
-  { x1: 40, y1: 330, x2: 40, y2: 900 },
+  { x1: 40, y1: 330, x2: 40, y2: 1280 },
   // Sloped guides down to the flippers. The right guide starts at the divider's foot
   // (810, 900), never inside the plunger lane: a ball rising in the lane must not clip it.
   { x1: 40, y1: 900, x2: 295, y2: 1095 },
@@ -73,7 +74,10 @@ export const DRAIN_Y = 1240;
 export const PLUNGER = {
   x: 835,
   restY: 1139, // the ball's centre rests one radius above the lane floor (y 1150)
-  minPower: 1050,
+  // Minimum launch must reach the top arc (y ~248 above the lane) so the arc deflects
+  // the ball into play: from restY 1139 that needs |vy| above ~1640, or the ball peaks
+  // below the divider top (y 420) and falls straight back down the lane forever.
+  minPower: 1600,
   maxPower: 2400,
   chargeSeconds: 0.8,
 };

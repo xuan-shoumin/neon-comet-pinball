@@ -82,7 +82,7 @@ function runGame() {
     world.reset();
     accumulator = 0;
     screen = SCREEN_PLAY;
-    announce('Playing. Three balls. Light C-O-M for multiball.');
+    announce('Playing. Three balls. Tap or hold Space to launch. Light C-O-M for multiball.');
   }
 
   function endGame() {
@@ -138,7 +138,10 @@ function runGame() {
     const held = input.held();
     const events = world.step(
       STEP,
-      { left: held.left, right: held.right, plunger: held.plunger, launch: Boolean(actions & ACTION_LAUNCH) },
+      // A tap (ACTION_CONFIRM) also launches: on touch screens there is no Space key,
+      // so without this the plunger has no control at all and a served ball can never
+      // be launched. It only fires while a ball is resting in the lane.
+      { left: held.left, right: held.right, plunger: held.plunger, launch: Boolean(actions & (ACTION_LAUNCH | ACTION_CONFIRM)) },
       false,
     );
     playEvents(events);
@@ -172,7 +175,7 @@ function runGame() {
     }
   });
 
-  announce('Neon Comet Pinball. Press Space or click to start.');
+  announce('Neon Comet Pinball. Press Space or tap to start — tap again to launch.');
   requestAnimationFrame(frame);
 }
 
