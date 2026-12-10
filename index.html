@@ -6,13 +6,15 @@
 <title>Neon Comet Pinball</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #070a16; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  /* Letterboxed by the renderer (see fit): the canvas keeps the table's 900x1280
+     shape and is centred, so a tall phone never stretches the picture. */
+  #game { position: fixed; inset: 0; margin: auto; display: block; touch-action: none; }
   /* Read aloud, never shown: the status line screen readers announce. */
   #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Neon Comet Pinball: flip with the arrow keys or Z and slash, hold Space to charge the plunger and release to launch"></canvas>
+<canvas id="game" aria-label="Neon Comet Pinball: flip with the arrow keys or Z and slash, or tap each side; hold Space to charge the plunger and release to launch, or tap to launch"></canvas>
 <p id="status" role="status" aria-live="polite"></p>
 <script type="module">
 
@@ -775,11 +777,26 @@ function createRenderer(canvas) {
   const ctx = canvas.getContext('2d');
   const stars = makeStars();
 
+  // The canvas is letterboxed, never stretched: it keeps the table's own 900x1280
+  // shape and is centred in the window, so circles stay round on a tall phone.
+  // (The old code let the CSS box fill the whole window while the backing store
+  // kept the table's shape, so the browser stretched the picture vertically and
+  // the table came out tall and warped.)
+  let fittedWidth = 0;
+  let fittedHeight = 0;
   function fit() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const scale = Math.min(canvas.clientWidth / FIELD.width, canvas.clientHeight / FIELD.height);
-    canvas.width = Math.round(FIELD.width * scale * dpr);
-    canvas.height = Math.round(FIELD.height * scale * dpr);
+    const scale = Math.min(window.innerWidth / FIELD.width, window.innerHeight / FIELD.height);
+    const cssWidth = Math.floor(FIELD.width * scale);
+    const cssHeight = Math.floor(FIELD.height * scale);
+    if (cssWidth !== fittedWidth || cssHeight !== fittedHeight) {
+      fittedWidth = cssWidth;
+      fittedHeight = cssHeight;
+      canvas.style.width = `${cssWidth}px`;
+      canvas.style.height = `${cssHeight}px`;
+      canvas.width = Math.round(cssWidth * dpr);
+      canvas.height = Math.round(cssHeight * dpr);
+    }
     ctx.setTransform(canvas.width / FIELD.width, 0, 0, canvas.height / FIELD.height, 0, 0);
     return scale * dpr;
   }
@@ -798,44 +815,49 @@ function createRenderer(canvas) {
   }
 
   function drawTable(state) {
-    // Table body.
+    // Table body: the outer boundary, so the outlane corners below the guides are
+    // table, not empty background — a ball that slips past a flipper is inside the
+    // table until it drains. The guides and flippers are drawn on top of it.
     ctx.fillStyle = PALETTE.table;
     ctx.beginPath();
     ctx.moveTo(860, 90);
-    ctx.lineTo(860, 900);
-    ctx.lineTo(605, 1095);
-    ctx.lineTo(570, 1130);
-    ctx.lineTo(570, 1240);
-    ctx.lineTo(330, 1240);
-    ctx.lineTo(330, 1130);
-    ctx.lineTo(295, 1095);
-    ctx.lineTo(40, 900);
+    ctx.lineTo(860, 1240);
+    ctx.lineTo(40, 1240);
     ctx.lineTo(40, 330);
+    // Top arc: trace the ellipse over the table, not a straight diagonal.
+    for (let deg = -180; deg <= 0; deg += 6) {
+      const rad = (deg * Math.PI) / 180;
+      ctx.lineTo(450 + 410 * Math.cos(rad), 330 + 240 * Math.sin(rad));
+    }
     ctx.closePath();
     ctx.fill();
     ctx.strokeStyle = PALETTE.tableEdge;
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // Neon rails: the top arc and the walls.
+    // Neon rails, drawn where the physics walls are: the outer walls run to the
+    // bottom, the guides start at the guides' own feet, and the top arc retraces
+    // the physics arc (-180 to 0 degrees, over the top). The old retrace ran from
+    // -78 to 180 degrees, so it cut straight through the middle of the table.
     ctx.strokeStyle = PALETTE.rail;
     ctx.lineWidth = 4;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(860, 90);
-    ctx.lineTo(860, 900);
-    ctx.lineTo(605, 1095);
+    ctx.lineTo(860, 1240);
     ctx.moveTo(40, 330);
-    ctx.lineTo(40, 900);
+    ctx.lineTo(40, 1240);
+    ctx.moveTo(40, 900);
     ctx.lineTo(295, 1095);
+    ctx.moveTo(810, 900);
+    ctx.lineTo(605, 1095);
     ctx.stroke();
-    // Top arc, drawn from the world's own wall segments would be fiddly: retrace it.
     ctx.beginPath();
-    for (let deg = -78; deg <= 180; deg += 6) {
+    for (let deg = -180; deg <= 0; deg += 6) {
       const rad = (deg * Math.PI) / 180;
       const x = 450 + 410 * Math.cos(rad);
       const y = 330 + 240 * Math.sin(rad);
-      if (deg === -78) ctx.moveTo(x, y);
+      if (deg === -180) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -844,7 +866,9 @@ function createRenderer(canvas) {
     ctx.strokeStyle = PALETTE.railDim;
     ctx.lineWidth = 4;
     ctx.beginPath();
-    ctx.moveTo(810, 200);
+    // The divider tops out at y 420, where the ball exits into the playfield —
+    // drawing it higher would show a wall the ball passes straight through.
+    ctx.moveTo(810, 420);
     ctx.lineTo(810, 900);
     ctx.moveTo(810, 1150);
     ctx.lineTo(860, 1150);
@@ -1127,9 +1151,9 @@ function createRenderer(canvas) {
       drawOverlay('NEON COMET', [
         'A pinball table among the stars.',
         'Left / Right arrows or Z and / to flip — or tap each side.',
-        'Hold SPACE to charge the plunger, release to launch.',
+        'Hold SPACE to charge the plunger, release to launch — or just tap.',
         'Light C-O-M for multiball. Ride the ramp. Clear the targets.',
-        'Press SPACE or click to start.',
+        'Press SPACE or tap to start.',
       ], PALETTE.rail);
     } else if (screen === SCREEN_PAUSED) {
       drawOverlay('PAUSED', ['Press P or SPACE to keep playing.'], PALETTE.text);
@@ -1137,7 +1161,7 @@ function createRenderer(canvas) {
       drawOverlay('GAME OVER', [
         `Final score: ${state.score.toLocaleString('en-US')}`,
         `Best: ${Math.max(best, state.score).toLocaleString('en-US')}`,
-        'Press SPACE or click to play again.',
+        'Press SPACE or tap to play again.',
       ], PALETTE.danger);
     }
   }
