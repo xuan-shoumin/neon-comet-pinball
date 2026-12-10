@@ -1,0 +1,1571 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neon Comet Pinball</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #070a16; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Neon Comet Pinball: flip with the arrow keys or Z and slash, hold Space to charge the plunger and release to launch"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module">
+
+// ---- config.js ----
+// Neon Comet Pinball: every tuning number, colour and table coordinate in one place.
+// The playfield is a fixed 900x1280 logical area; the renderer scales it to the window,
+// so no rule below depends on the screen size.
+
+const FIELD = { width: 900, height: 1280 };
+
+/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
+const STEP = 1 / 60;
+/** Physics substeps per fixed step, so a fast ball cannot tunnel through a thin wall:
+ * at the top speed the ball moves less than its own radius per substep. */
+const SUBSTEPS = 4;
+
+const BALL = { radius: 11, maxSpeed: 2400 };
+const GRAVITY = 1500;
+const WALL_BOUNCE = 0.5;
+
+const BALLS_PER_GAME = 3;
+const BALL_SAVE_SECONDS = 8;
+
+/** A wall is a line segment the ball bounces off: {x1, y1, x2, y2}. */
+function arcPoints(cx, cy, rx, ry, fromDeg, toDeg, stepDeg) {
+  const points = [];
+  for (let deg = fromDeg; deg <= toDeg; deg += stepDeg) {
+    const rad = (deg * Math.PI) / 180;
+    points.push({ x: cx + rx * Math.cos(rad), y: cy + ry * Math.sin(rad) });
+  }
+  return points;
+}
+
+function polylineToSegments(points) {
+  const segments = [];
+  for (let i = 0; i < points.length - 1; i += 1) {
+    segments.push({ x1: points[i].x, y1: points[i].y, x2: points[i + 1].x, y2: points[i + 1].y });
+  }
+  return segments;
+}
+
+// The table's outer boundary, clockwise from the top of the plunger lane: the top arc
+// (an ellipse) sweeps left over the playfield, the left wall runs down, and the two sloped
+// guides funnel the ball toward the flippers.
+const TOP_ARC = arcPoints(450, 330, 410, 240, -180, 0, 6);
+const WALLS = [
+  // Plunger lane: right wall and floor.
+  { x1: 860, y1: 90, x2: 860, y2: 1150 },
+  { x1: 810, y1: 1150, x2: 860, y2: 1150 },
+  // Plunger lane divider: the ball exits over its top into the playfield.
+  { x1: 810, y1: 420, x2: 810, y2: 900 },
+  // Top arc, then the left wall.
+  ...polylineToSegments(TOP_ARC),
+  { x1: 40, y1: 330, x2: 40, y2: 900 },
+  // Sloped guides down to the flippers. The right guide starts at the divider's foot
+  // (810, 900), never inside the plunger lane: a ball rising in the lane must not clip it.
+  { x1: 40, y1: 900, x2: 295, y2: 1095 },
+  { x1: 810, y1: 900, x2: 605, y2: 1095 },
+  // Short walls closing the flipper pivots to the guides.
+  { x1: 295, y1: 1095, x2: 330, y2: 1130 },
+  { x1: 605, y1: 1095, x2: 570, y2: 1130 },
+];
+
+const FLIPPERS = {
+  length: 100,
+  restDeg: 32,
+  upDeg: -28,
+  upSpeed: 22, // radians per second, snapping up
+  downSpeed: 11, // radians per second, falling back
+  left: { x: 330, y: 1130 },
+  right: { x: 570, y: 1130 },
+};
+
+/** The drain: a ball whose centre passes this height, between the flippers, is gone. */
+const DRAIN_Y = 1240;
+
+const PLUNGER = {
+  x: 835,
+  restY: 1139, // the ball's centre rests one radius above the lane floor (y 1150)
+  minPower: 1050,
+  maxPower: 2400,
+  chargeSeconds: 0.8,
+};
+
+const BUMPERS = [
+  { x: 300, y: 430, r: 32, points: 100, kick: 700 },
+  { x: 450, y: 375, r: 32, points: 100, kick: 700 },
+  { x: 600, y: 430, r: 32, points: 100, kick: 700 },
+];
+
+const SLINGS = [
+  { x: 330, y: 1000, r: 26, points: 10, kick: 520 },
+  { x: 570, y: 1000, r: 26, points: 10, kick: 520 },
+];
+
+/** Rollover lanes near the top: light all three for multiball. */
+const LANES = [
+  { x: 330, y: 255, r: 22, letter: 'C', points: 50 },
+  { x: 450, y: 230, r: 22, letter: 'O', points: 50 },
+  { x: 570, y: 255, r: 22, letter: 'M', points: 50 },
+];
+const LANES_BONUS = 500;
+
+/** The comet star in the middle of the table: every fifth hit pays a bonus. */
+const STAR = { x: 450, y: 560, r: 18, points: 25, hitsForBonus: 5, bonus: 1000 };
+
+/** Drop targets: knock all three down for a bonus and a fresh set. */
+const TARGETS = [
+  { x: 170, y: 730, w: 44, h: 16, points: 50 },
+  { x: 228, y: 730, w: 44, h: 16, points: 50 },
+  { x: 286, y: 730, w: 44, h: 16, points: 50 },
+];
+const TARGETS_BONUS = 500;
+
+/**
+ * The ramp: a ball crossing the mouth fast enough is caught and rides the raised tube
+ * over the table, scoring as it goes, and drops out over the left inlane.
+ * The path is a cubic Bezier from the mouth to the exit.
+ */
+const RAMP = {
+  mouth: { x: 700, y: 600, r: 30 },
+  minSpeed: 650,
+  points: 250,
+  rideSeconds: 0.9,
+  exitSpeed: 520,
+  path: [
+    { x: 700, y: 600 },
+    { x: 640, y: 380 },
+    { x: 430, y: 300 },
+    { x: 230, y: 470 },
+    { x: 210, y: 700 },
+    { x: 215, y: 900 },
+  ],
+};
+
+const PALETTE = {
+  backdrop: '#070a16',
+  table: '#101736',
+  tableEdge: '#1d2b52',
+  rail: '#22d3ee',
+  railDim: '#155e75',
+  lane: '#f472b6',
+  bumper: '#f43f5e',
+  bumperLit: '#fda4af',
+  flipper: '#f59e0b',
+  flipperEdge: '#fbbf24',
+  ball: '#f8fafc',
+  ballGlow: '#7dd3fc',
+  target: '#a3e635',
+  targetDown: '#3f6212',
+  ramp: '#c084fc',
+  text: '#eef1f5',
+  muted: '#8b93a3',
+  gold: '#facc15',
+  danger: '#fb7185',
+};
+
+const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+
+/** Where the best score is kept between visits (this browser only). */
+const BEST_KEY = 'neon-comet-pinball.best';
+
+// ---- random.js ----
+// A small seeded random number generator (mulberry32): the same seed gives the same game,
+// which is what makes the screenshot scenes repeatable.
+
+function createRandom(seed) {
+  let a = seed | 0;
+  return function random() {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---- world.js ----
+// Neon Comet Pinball: the rules and the physics, with no drawing and no browser in it.
+// A ball, two flippers, three pop bumpers, two slingshots, three rollover lanes, a comet
+// star, three drop targets, a raised ramp and a plunger. step() advances one fixed step
+// and returns what happened as bit flags, so the caller can react (sounds, announcements)
+// without the world knowing about screens or sound. Nothing here allocates after
+// createWorld returns, and the only randomness is the seeded generator, so a fixed seed
+// and fixed inputs always replay the same game.
+
+
+
+const EVENT_BUMPER = 1;
+const EVENT_SLING = 2;
+const EVENT_LANE = 4;
+const EVENT_RAMP = 8;
+const EVENT_TARGET = 16;
+const EVENT_DRAIN = 32;
+const EVENT_OVER = 64;
+const EVENT_LAUNCH = 128;
+const EVENT_MULTIBALL = 256;
+const EVENT_SAVE = 512;
+const EVENT_BONUS = 1024;
+
+const TAU = Math.PI * 2;
+
+function clamp(value, min, max) {
+  return value < min ? min : value > max ? max : value;
+}
+
+function length(x, y) {
+  return Math.hypot(x, y);
+}
+
+/** Closest point on the segment (x1,y1)-(x2,y2) to (px,py). */
+function closestOnSegment(px, py, segment) {
+  const dx = segment.x2 - segment.x1;
+  const dy = segment.y2 - segment.y1;
+  const lenSq = dx * dx + dy * dy;
+  let t = lenSq === 0 ? 0 : ((px - segment.x1) * dx + (py - segment.y1) * dy) / lenSq;
+  t = clamp(t, 0, 1);
+  return { x: segment.x1 + t * dx, y: segment.y1 + t * dy, t };
+}
+
+/** A Catmull-Rom spline through the ramp's control points, sampled into a polyline. */
+function sampleRampPath(points, samples) {
+  const pts = [{ ...points[0] }, ...points, { ...points[points.length - 1] }];
+  const out = [];
+  for (let i = 0; i < pts.length - 3; i += 1) {
+    const p0 = pts[i];
+    const p1 = pts[i + 1];
+    const p2 = pts[i + 2];
+    const p3 = pts[i + 3];
+    for (let j = 0; j < samples; j += 1) {
+      const t = j / samples;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      out.push({
+        x:
+          0.5 *
+          (2 * p1.x +
+            (-p0.x + p2.x) * t +
+            (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+            (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+        y:
+          0.5 *
+          (2 * p1.y +
+            (-p0.y + p2.y) * t +
+            (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+            (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
+      });
+    }
+  }
+  out.push({ ...points[points.length - 1] });
+  return out;
+}
+
+function pathLengths(polyline) {
+  const lengths = [0];
+  for (let i = 1; i < polyline.length; i += 1) {
+    lengths.push(lengths[i - 1] + length(polyline[i].x - polyline[i - 1].x, polyline[i].y - polyline[i - 1].y));
+  }
+  return lengths;
+}
+
+function createWorld(random) {
+  const rampPolyline = sampleRampPath(RAMP.path, 24);
+  const rampLengths = pathLengths(rampPolyline);
+  const rampTotal = rampLengths[rampLengths.length - 1];
+
+  /** Position and tangent on the ramp at distance `d` along it. */
+  function rampAt(d) {
+    const clamped = clamp(d, 0, rampTotal);
+    let i = 1;
+    while (i < rampLengths.length - 1 && rampLengths[i] < clamped) i += 1;
+    const segLen = rampLengths[i] - rampLengths[i - 1] || 1;
+    const t = (clamped - rampLengths[i - 1]) / segLen;
+    const a = rampPolyline[i - 1];
+    const b = rampPolyline[i];
+    const x = a.x + (b.x - a.x) * t;
+    const y = a.y + (b.y - a.y) * t;
+    const tx = (b.x - a.x) / segLen;
+    const ty = (b.y - a.y) / segLen;
+    return { x, y, tx, ty };
+  }
+
+  const leftRest = (FLIPPERS.restDeg * Math.PI) / 180;
+  const leftUp = (FLIPPERS.upDeg * Math.PI) / 180;
+  const rightRest = Math.PI - leftRest;
+  const rightUp = Math.PI - leftUp;
+
+  const flippers = {
+    left: { angle: leftRest, omega: 0 },
+    right: { angle: rightRest, omega: 0 },
+  };
+
+  const balls = [];
+  const bumperFlash = [0, 0, 0];
+  const lanesLit = [false, false, false];
+  const targetsDown = [false, false, false];
+
+  const state = {
+    balls,
+    flippers,
+    bumperFlash,
+    lanesLit,
+    targetsDown,
+    score: 0,
+    reserve: BALLS_PER_GAME,
+    starHits: 0,
+    saveTimer: 0,
+    // One ball save per ball served: once it is used, the next launch gets no fresh window.
+    saveAvailable: true,
+    plungerCharge: 0,
+    message: '',
+    messageUntil: 0,
+    elapsed: 0,
+    rampPolyline,
+  };
+
+  function showMessage(text, seconds) {
+    state.message = text;
+    state.messageUntil = state.elapsed + seconds;
+  }
+
+  function newBall() {
+    return {
+      x: PLUNGER.x,
+      y: PLUNGER.restY,
+      vx: 0,
+      vy: 0,
+      r: BALL.radius,
+      inLane: true,
+      onRamp: -1,
+      idleTime: 0,
+      lanesInside: [false, false, false],
+      starInside: false,
+    };
+  }
+
+  function serveBall() {
+    if (state.reserve <= 0) return false;
+    state.reserve -= 1;
+    balls.push(newBall());
+    state.saveAvailable = true;
+    return true;
+  }
+
+  function reset() {
+    balls.length = 0;
+    for (let i = 0; i < bumperFlash.length; i += 1) bumperFlash[i] = 0;
+    for (let i = 0; i < lanesLit.length; i += 1) lanesLit[i] = false;
+    for (let i = 0; i < targetsDown.length; i += 1) targetsDown[i] = false;
+    state.score = 0;
+    state.reserve = BALLS_PER_GAME;
+    state.starHits = 0;
+    state.saveTimer = 0;
+    state.plungerCharge = 0;
+    state.message = '';
+    state.messageUntil = 0;
+    state.elapsed = 0;
+    flippers.left.angle = leftRest;
+    flippers.left.omega = 0;
+    flippers.right.angle = rightRest;
+    flippers.right.omega = 0;
+    serveBall();
+  }
+
+  /** Push the ball out of a wall segment and bounce it off. */
+  function collideWall(ball, wall) {
+    const closest = closestOnSegment(ball.x, ball.y, wall);
+    const dx = ball.x - closest.x;
+    const dy = ball.y - closest.y;
+    const dist = length(dx, dy);
+    if (dist >= ball.r) return;
+    // Dead centre on the segment (distance zero) has no normal of its own:
+    // push the ball up, out of the table's floor, rather than letting it fall through.
+    const nx = dist === 0 ? 0 : dx / dist;
+    const ny = dist === 0 ? -1 : dy / dist;
+    ball.x = closest.x + nx * ball.r;
+    ball.y = closest.y + ny * ball.r;
+    const vn = ball.vx * nx + ball.vy * ny;
+    if (vn < 0) {
+      ball.vx -= (1 + WALL_BOUNCE) * vn * nx;
+      ball.vy -= (1 + WALL_BOUNCE) * vn * ny;
+    }
+  }
+
+  /** A flipper is a moving segment: the ball bounces off it and picks up its swing. */
+  function flipperSegment(side) {
+    const flipper = flippers[side];
+    const pivot = FLIPPERS[side];
+    const tipX = pivot.x + FLIPPERS.length * Math.cos(flipper.angle);
+    const tipY = pivot.y + FLIPPERS.length * Math.sin(flipper.angle);
+    return { x1: pivot.x, y1: pivot.y, x2: tipX, y2: tipY };
+  }
+
+  function collideFlipper(ball, side) {
+    const flipper = flippers[side];
+    const pivot = FLIPPERS[side];
+    const segment = flipperSegment(side);
+    const closest = closestOnSegment(ball.x, ball.y, segment);
+    const dx = ball.x - closest.x;
+    const dy = ball.y - closest.y;
+    const dist = length(dx, dy);
+    // The flipper is a capsule 8 px thick, so a fast ball cannot slip through it.
+    const touch = ball.r + 8;
+    if (dist >= touch) return;
+    const nx = dist === 0 ? 0 : dx / dist;
+    const ny = dist === 0 ? -1 : dy / dist;
+    ball.x = closest.x + nx * touch;
+    ball.y = closest.y + ny * touch;
+    // Velocity of the flipper's surface at the contact point.
+    const rx = closest.x - pivot.x;
+    const ry = closest.y - pivot.y;
+    const cvx = -flipper.omega * ry;
+    const cvy = flipper.omega * rx;
+    const rvx = ball.vx - cvx;
+    const rvy = ball.vy - cvy;
+    const vn = rvx * nx + rvy * ny;
+    if (vn < 0) {
+      ball.vx -= 1.55 * vn * nx;
+      ball.vy -= 1.55 * vn * ny;
+    }
+  }
+
+  function collideCircle(ball, cx, cy, radius, kick, jitter) {
+    const dx = ball.x - cx;
+    const dy = ball.y - cy;
+    const dist = length(dx, dy);
+    const minDist = ball.r + radius;
+    if (dist >= minDist) return false;
+    const nx = dist === 0 ? 0 : dx / dist;
+    const ny = dist === 0 ? -1 : dy / dist;
+    ball.x = cx + nx * minDist;
+    ball.y = cy + ny * minDist;
+    const speed = Math.max(kick, length(ball.vx, ball.vy) * 1.05);
+    const angle = Math.atan2(ny, nx) + (random() - 0.5) * jitter;
+    ball.vx = Math.cos(angle) * speed;
+    ball.vy = Math.sin(angle) * speed;
+    return true;
+  }
+
+  function collideTarget(ball, target, index) {
+    if (targetsDown[index]) return false;
+    const cx = clamp(ball.x, target.x, target.x + target.w);
+    const cy = clamp(ball.y, target.y, target.y + target.h);
+    const dx = ball.x - cx;
+    const dy = ball.y - cy;
+    const dist = length(dx, dy);
+    if (dist >= ball.r) return false;
+    let nx;
+    let ny;
+    if (dist === 0) {
+      nx = 0;
+      ny = -1;
+    } else {
+      nx = dx / dist;
+      ny = dy / dist;
+    }
+    ball.x = cx + nx * ball.r;
+    ball.y = cy + ny * ball.r;
+    const vn = ball.vx * nx + ball.vy * ny;
+    if (vn < 0) {
+      ball.vx -= 1.4 * vn * nx;
+      ball.vy -= 1.4 * vn * ny;
+    }
+    targetsDown[index] = true;
+    return true;
+  }
+
+  function insideSensor(ball, sensor) {
+    return length(ball.x - sensor.x, ball.y - sensor.y) < sensor.r + ball.r * 0.4;
+  }
+
+  function stepFlipper(flipper, targetAngle, dt, held) {
+    const speed = held ? FLIPPERS.upSpeed : FLIPPERS.downSpeed;
+    const before = flipper.angle;
+    if (flipper.angle < targetAngle) flipper.angle = Math.min(targetAngle, flipper.angle + speed * dt);
+    else if (flipper.angle > targetAngle) flipper.angle = Math.max(targetAngle, flipper.angle - speed * dt);
+    flipper.omega = (flipper.angle - before) / dt;
+  }
+
+  function launchLaneBall(ball, power) {
+    ball.inLane = false;
+    ball.vx = 0;
+    ball.vy = -(PLUNGER.minPower + (PLUNGER.maxPower - PLUNGER.minPower) * power);
+    if (state.saveAvailable) state.saveTimer = BALL_SAVE_SECONDS;
+    state.plungerCharge = 0;
+  }
+
+  /**
+   * One fixed step. `controls` is { left, right, plunger } held states plus a one-shot
+   * `launch` flag for the plunger release. With `harmless` set (the title screen's
+   * backdrop) the ball bounces around, nothing scores and nothing drains.
+   */
+  function step(dt, controls, harmless) {
+    let events = 0;
+    const sub = dt / SUBSTEPS;
+    state.elapsed += dt;
+    if (state.saveTimer > 0) state.saveTimer = Math.max(0, state.saveTimer - dt);
+    for (let i = 0; i < bumperFlash.length; i += 1) {
+      if (bumperFlash[i] > 0) bumperFlash[i] = Math.max(0, bumperFlash[i] - dt);
+    }
+    if (state.message !== '' && state.elapsed > state.messageUntil) state.message = '';
+
+    for (let s = 0; s < SUBSTEPS; s += 1) {
+      stepFlipper(flippers.left, controls.left ? leftUp : leftRest, sub, controls.left);
+      stepFlipper(flippers.right, controls.right ? rightUp : rightRest, sub, controls.right);
+
+      // The plunger charges while held; releasing it fires the ball in the lane.
+      // It only fires once the ball is resting on the lane floor, so a ball still
+      // falling back down the lane cannot be teleported onto it.
+      const laneBall = balls.find((ball) => ball.inLane);
+      if (laneBall && laneBall.y > 1120) {
+        if (controls.plunger) {
+          state.plungerCharge = Math.min(1, state.plungerCharge + sub / PLUNGER.chargeSeconds);
+        } else if (controls.launch) {
+          launchLaneBall(laneBall, Math.max(0.25, state.plungerCharge));
+          events |= EVENT_LAUNCH;
+        }
+      } else {
+        state.plungerCharge = 0;
+      }
+
+      for (let bi = balls.length - 1; bi >= 0; bi -= 1) {
+        const ball = balls[bi];
+
+        if (ball.onRamp >= 0) {
+          // Riding the raised tube: the ball follows the path, collisions off.
+          ball.onRamp += sub / RAMP.rideSeconds;
+          if (ball.onRamp >= 1) {
+            const end = rampAt(rampTotal);
+            ball.x = end.x;
+            ball.y = end.y;
+            ball.vx = end.tx * RAMP.exitSpeed;
+            ball.vy = end.ty * RAMP.exitSpeed;
+            ball.onRamp = -1;
+          } else {
+            const at = rampAt(ball.onRamp * rampTotal);
+            ball.x = at.x;
+            ball.y = at.y;
+            ball.vx = at.tx * (rampTotal / RAMP.rideSeconds);
+            ball.vy = at.ty * (rampTotal / RAMP.rideSeconds);
+          }
+          continue;
+        }
+
+        ball.vy += GRAVITY * sub;
+        const speed = length(ball.vx, ball.vy);
+        if (speed > BALL.maxSpeed) {
+          ball.vx = (ball.vx / speed) * BALL.maxSpeed;
+          ball.vy = (ball.vy / speed) * BALL.maxSpeed;
+        }
+        ball.x += ball.vx * sub;
+        ball.y += ball.vy * sub;
+
+        for (const wall of WALLS) collideWall(ball, wall);
+        collideFlipper(ball, 'left');
+        collideFlipper(ball, 'right');
+
+        if (!harmless) {
+          for (let i = 0; i < BUMPERS.length; i += 1) {
+            const bumper = BUMPERS[i];
+            if (collideCircle(ball, bumper.x, bumper.y, bumper.r, bumper.kick, 0.3)) {
+              bumperFlash[i] = 0.18;
+              state.score += bumper.points;
+              events |= EVENT_BUMPER;
+            }
+          }
+          for (const sling of SLINGS) {
+            if (collideCircle(ball, sling.x, sling.y, sling.r, sling.kick, 0.15)) {
+              state.score += sling.points;
+              events |= EVENT_SLING;
+            }
+          }
+          for (let i = 0; i < TARGETS.length; i += 1) {
+            if (collideTarget(ball, TARGETS[i], i)) {
+              state.score += TARGETS[i].points;
+              events |= EVENT_TARGET;
+              if (targetsDown.every(Boolean)) {
+                state.score += TARGETS_BONUS;
+                for (let j = 0; j < targetsDown.length; j += 1) targetsDown[j] = false;
+                if (state.reserve < 5) state.reserve += 1;
+                showMessage(`TARGETS CLEAR +${TARGETS_BONUS} — EXTRA BALL`, 2.5);
+                events |= EVENT_BONUS;
+              }
+            }
+          }
+          // Rollover lanes: light each one the ball rolls through.
+          for (let i = 0; i < LANES.length; i += 1) {
+            const inside = insideSensor(ball, LANES[i]);
+            if (inside && !ball.lanesInside[i]) {
+              ball.lanesInside[i] = true;
+              if (!lanesLit[i]) {
+                lanesLit[i] = true;
+                state.score += LANES[i].points;
+                events |= EVENT_LANE;
+                if (lanesLit.every(Boolean)) {
+                  state.score += LANES_BONUS;
+                  for (let j = 0; j < lanesLit.length; j += 1) lanesLit[j] = false;
+                  showMessage(`COMET LANES +${LANES_BONUS} — MULTIBALL!`, 2.5);
+                  events |= EVENT_MULTIBALL;
+                  const extra = newBall();
+                  extra.inLane = false;
+                  extra.x = 450;
+                  extra.y = 200;
+                  extra.vx = (random() - 0.5) * 120;
+                  extra.vy = 240;
+                  balls.push(extra);
+                }
+              }
+            } else if (!inside) {
+              ball.lanesInside[i] = false;
+            }
+          }
+          // The comet star in the middle of the table.
+          const starInside = insideSensor(ball, STAR);
+          if (starInside && !ball.starInside) {
+            ball.starInside = true;
+            state.starHits += 1;
+            state.score += STAR.points;
+            events |= EVENT_LANE;
+            if (state.starHits % STAR.hitsForBonus === 0) {
+              state.score += STAR.bonus;
+              showMessage(`COMET BONUS +${STAR.bonus}`, 2.5);
+              events |= EVENT_BONUS;
+            }
+          } else if (!starInside) {
+            ball.starInside = false;
+          }
+          // The ramp mouth: a fast ball is caught and rides the tube.
+          if (insideSensor(ball, RAMP.mouth) && length(ball.vx, ball.vy) > RAMP.minSpeed) {
+            ball.onRamp = 0;
+            state.score += RAMP.points;
+            showMessage(`RAMP +${RAMP.points}`, 1.8);
+            events |= EVENT_RAMP;
+          }
+        }
+
+        // A ball that has rolled into the shooter lane from above is back in the lane:
+        // it waits on the floor to be launched again. A ball still rising out of a launch
+        // (vy very negative) is not caught by this.
+        if (!ball.inLane && ball.onRamp < 0 && ball.x > 812 && ball.y > 420 && ball.vy > -100) {
+          ball.inLane = true;
+        }
+
+        // A ball that has sat still off the lane is wedged somewhere: nudge it loose
+        // toward the middle of the table so play never stalls.
+        if (!ball.inLane && ball.onRamp < 0) {
+          if (length(ball.vx, ball.vy) < 25) {
+            ball.idleTime += sub;
+            if (ball.idleTime > 1.5) {
+              ball.idleTime = 0;
+              ball.vx += (450 - ball.x) * 0.4;
+              ball.vy -= 140;
+            }
+          } else {
+            ball.idleTime = 0;
+          }
+        }
+
+        // The drain, or the bouncy floor of the title screen's backdrop.
+        if (ball.y - ball.r > DRAIN_Y) {
+          if (harmless) {
+            ball.y = DRAIN_Y - ball.r;
+            ball.vy = -Math.abs(ball.vy) * 0.8;
+          } else if (state.saveTimer > 0) {
+            state.saveTimer = 0;
+            state.saveAvailable = false;
+            ball.x = PLUNGER.x;
+            ball.y = PLUNGER.restY;
+            ball.vx = 0;
+            ball.vy = 0;
+            ball.inLane = true;
+            ball.onRamp = -1;
+            showMessage('BALL SAVED', 2);
+            events |= EVENT_SAVE;
+          } else {
+            balls.splice(bi, 1);
+            events |= EVENT_DRAIN;
+            if (balls.length === 0) {
+              if (serveBall()) {
+                showMessage(`BALL ${BALLS_PER_GAME - state.reserve}`, 1.5);
+              } else {
+                events |= EVENT_OVER;
+              }
+            }
+          }
+        }
+        // Never let a ball leave the table sideways: the walls should hold it, but a
+        // numerical slip must drain, not escape.
+        if (ball.x < -40 || ball.x > FIELD.width + 40 || ball.y < -40) {
+          ball.x = clamp(ball.x, 60, FIELD.width - 60);
+          ball.y = Math.max(ball.y, 60);
+          ball.vx *= -0.5;
+          ball.vy = Math.abs(ball.vy);
+        }
+      }
+    }
+    return events;
+  }
+
+  reset();
+  return { state, reset, step, serveBall };
+}
+
+// ---- render.js ----
+// Neon Comet Pinball: everything on screen, and nothing else. The renderer paints the
+// world's state onto a canvas: the table, its rails and lights, the flippers and the ball,
+// the score, and the title, pause and game-over overlays. It keeps no game state of its
+// own beyond the starfield it draws behind the table.
+
+
+
+const SCREEN_TITLE = 0;
+const SCREEN_PLAY = 1;
+const SCREEN_PAUSED = 2;
+const SCREEN_OVER = 3;
+
+/** The starfield behind the table: fixed dots from a fixed seed, so every render agrees. */
+function makeStars() {
+  let a = 1234567;
+  const next = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const stars = [];
+  for (let i = 0; i < 110; i += 1) {
+    stars.push({ x: next() * FIELD.width, y: next() * FIELD.height, r: 0.6 + next() * 1.6, a: 0.15 + next() * 0.5 });
+  }
+  return stars;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function starPath(ctx, x, y, r) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i += 1) {
+    const radius = i % 2 === 0 ? r : r * 0.45;
+    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+    const px = x + radius * Math.cos(angle);
+    const py = y + radius * Math.sin(angle);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function createRenderer(canvas) {
+  const ctx = canvas.getContext('2d');
+  const stars = makeStars();
+
+  function fit() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const scale = Math.min(canvas.clientWidth / FIELD.width, canvas.clientHeight / FIELD.height);
+    canvas.width = Math.round(FIELD.width * scale * dpr);
+    canvas.height = Math.round(FIELD.height * scale * dpr);
+    ctx.setTransform(canvas.width / FIELD.width, 0, 0, canvas.height / FIELD.height, 0, 0);
+    return scale * dpr;
+  }
+
+  function drawBackdrop() {
+    ctx.fillStyle = PALETTE.backdrop;
+    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
+    for (const star of stars) {
+      ctx.globalAlpha = star.a;
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawTable(state) {
+    // Table body.
+    ctx.fillStyle = PALETTE.table;
+    ctx.beginPath();
+    ctx.moveTo(860, 90);
+    ctx.lineTo(860, 900);
+    ctx.lineTo(605, 1095);
+    ctx.lineTo(570, 1130);
+    ctx.lineTo(570, 1240);
+    ctx.lineTo(330, 1240);
+    ctx.lineTo(330, 1130);
+    ctx.lineTo(295, 1095);
+    ctx.lineTo(40, 900);
+    ctx.lineTo(40, 330);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.tableEdge;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Neon rails: the top arc and the walls.
+    ctx.strokeStyle = PALETTE.rail;
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(860, 90);
+    ctx.lineTo(860, 900);
+    ctx.lineTo(605, 1095);
+    ctx.moveTo(40, 330);
+    ctx.lineTo(40, 900);
+    ctx.lineTo(295, 1095);
+    ctx.stroke();
+    // Top arc, drawn from the world's own wall segments would be fiddly: retrace it.
+    ctx.beginPath();
+    for (let deg = -78; deg <= 180; deg += 6) {
+      const rad = (deg * Math.PI) / 180;
+      const x = 450 + 410 * Math.cos(rad);
+      const y = 330 + 240 * Math.sin(rad);
+      if (deg === -78) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Plunger lane divider and the lane floor.
+    ctx.strokeStyle = PALETTE.railDim;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(810, 200);
+    ctx.lineTo(810, 900);
+    ctx.moveTo(810, 1150);
+    ctx.lineTo(860, 1150);
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.muted;
+    ctx.font = `600 20px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.save();
+    ctx.translate(836, 700);
+    ctx.rotate(Math.PI / 2);
+    ctx.fillText('LAUNCH', 0, 0);
+    ctx.restore();
+
+    // The drain slot between the flippers.
+    ctx.fillStyle = '#05070f';
+    roundRect(ctx, 400, DRAIN_Y - 6, 100, 34, 8);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.danger;
+    ctx.font = `700 15px ${FONT}`;
+    ctx.fillText('DRAIN', 450, DRAIN_Y + 18);
+  }
+
+  function drawRamp(state) {
+    const points = state.rampPolyline;
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.35)';
+    ctx.lineWidth = 26;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+    ctx.strokeStyle = PALETTE.ramp;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+    // The ramp mouth.
+    ctx.strokeStyle = PALETTE.ramp;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(RAMP.mouth.x, RAMP.mouth.y, RAMP.mouth.r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.ramp;
+    ctx.font = `700 17px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('RAMP', RAMP.mouth.x, RAMP.mouth.y + RAMP.mouth.r + 22);
+  }
+
+  function drawLanes(state) {
+    LANES.forEach((lane, i) => {
+      const lit = state.lanesLit[i];
+      ctx.beginPath();
+      ctx.arc(lane.x, lane.y, lane.r, 0, Math.PI * 2);
+      ctx.fillStyle = lit ? 'rgba(244, 114, 182, 0.5)' : 'rgba(244, 114, 182, 0.08)';
+      ctx.fill();
+      ctx.strokeStyle = lit ? PALETTE.lane : PALETTE.railDim;
+      ctx.lineWidth = lit ? 5 : 3;
+      ctx.stroke();
+      ctx.fillStyle = lit ? '#fff1f2' : PALETTE.muted;
+      ctx.font = `700 24px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lane.letter, lane.x, lane.y + 1);
+      ctx.textBaseline = 'alphabetic';
+    });
+    // The comet star: it fills in as its hits pile up toward the bonus.
+    const progress = (state.starHits % 5) / 5;
+    starPath(ctx, STAR.x, STAR.y, STAR.r + 6);
+    ctx.fillStyle = `rgba(250, 204, 21, ${0.15 + 0.75 * progress})`;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+
+  function drawBumpers(state) {
+    BUMPERS.forEach((bumper, i) => {
+      const flash = state.bumperFlash[i] > 0;
+      const gradient = ctx.createRadialGradient(
+        bumper.x - 8, bumper.y - 10, 4,
+        bumper.x, bumper.y, bumper.r + 6,
+      );
+      gradient.addColorStop(0, flash ? '#fff1f2' : '#fda4af');
+      gradient.addColorStop(0.55, PALETTE.bumper);
+      gradient.addColorStop(1, '#881337');
+      ctx.beginPath();
+      ctx.arc(bumper.x, bumper.y, bumper.r, 0, Math.PI * 2);
+      ctx.fillStyle = gradient;
+      ctx.fill();
+      ctx.strokeStyle = flash ? '#ffffff' : '#e11d48';
+      ctx.lineWidth = flash ? 5 : 3;
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.font = `700 15px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('100', bumper.x, bumper.y + 5);
+    });
+  }
+
+  function drawSlings() {
+    SLINGS.forEach((sling) => {
+      ctx.beginPath();
+      ctx.moveTo(sling.x - 30, sling.y - 22);
+      ctx.lineTo(sling.x + 30, sling.y - 22);
+      ctx.lineTo(sling.x, sling.y + 26);
+      ctx.closePath();
+      ctx.fillStyle = '#164e63';
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.rail;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    });
+  }
+
+  function drawTargets(state) {
+    TARGETS.forEach((target, i) => {
+      const down = state.targetsDown[i];
+      ctx.fillStyle = down ? PALETTE.targetDown : PALETTE.target;
+      roundRect(ctx, target.x, target.y + (down ? 8 : 0), target.w, target.h, 4);
+      ctx.fill();
+      if (!down) {
+        ctx.strokeStyle = '#d9f99d';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+    });
+    ctx.fillStyle = PALETTE.muted;
+    ctx.font = `600 16px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('DROP TARGETS — ALL THREE FOR +500 AND AN EXTRA BALL', 250, 770);
+  }
+
+  function drawFlippers(state) {
+    const drawOne = (side) => {
+      const flipper = state.flippers[side];
+      const pivot = FLIPPERS[side];
+      const tipX = pivot.x + FLIPPERS.length * Math.cos(flipper.angle);
+      const tipY = pivot.y + FLIPPERS.length * Math.sin(flipper.angle);
+      ctx.strokeStyle = PALETTE.flipperEdge;
+      ctx.lineWidth = 24;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pivot.x, pivot.y);
+      ctx.lineTo(tipX, tipY);
+      ctx.stroke();
+      ctx.strokeStyle = PALETTE.flipper;
+      ctx.lineWidth = 18;
+      ctx.beginPath();
+      ctx.moveTo(pivot.x, pivot.y);
+      ctx.lineTo(tipX, tipY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(pivot.x, pivot.y, 13, 0, Math.PI * 2);
+      ctx.fillStyle = PALETTE.flipperEdge;
+      ctx.fill();
+    };
+    drawOne('left');
+    drawOne('right');
+  }
+
+  function drawBalls(state) {
+    for (const ball of state.balls) {
+      const onRamp = ball.onRamp >= 0;
+      const radius = onRamp ? ball.r * 0.8 : ball.r;
+      // Motion blur: a short trail behind the ball.
+      const speed = Math.hypot(ball.vx, ball.vy);
+      if (speed > 60) {
+        const nx = ball.vx / speed;
+        const ny = ball.vy / speed;
+        const gradient = ctx.createLinearGradient(
+          ball.x, ball.y,
+          ball.x - nx * 34, ball.y - ny * 34,
+        );
+        gradient.addColorStop(0, 'rgba(125, 211, 252, 0.55)');
+        gradient.addColorStop(1, 'rgba(125, 211, 252, 0)');
+        ctx.strokeStyle = gradient;
+        ctx.lineWidth = radius * 1.4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(ball.x, ball.y);
+        ctx.lineTo(ball.x - nx * 34, ball.y - ny * 34);
+        ctx.stroke();
+      }
+      const glow = ctx.createRadialGradient(ball.x, ball.y, 1, ball.x, ball.y, radius + 10);
+      glow.addColorStop(0, '#ffffff');
+      glow.addColorStop(0.5, PALETTE.ballGlow);
+      glow.addColorStop(1, 'rgba(125, 211, 252, 0)');
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, radius + 10, 0, Math.PI * 2);
+      ctx.fillStyle = glow;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = PALETTE.ball;
+      ctx.fill();
+    }
+  }
+
+  function drawHud(state, best) {
+    const ballNumber = BALLS_PER_GAME - state.reserve;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = PALETTE.muted;
+    ctx.font = `600 18px ${FONT}`;
+    ctx.fillText('SCORE', 24, 34);
+    ctx.fillStyle = PALETTE.gold;
+    ctx.font = `700 40px ${FONT}`;
+    ctx.fillText(state.score.toLocaleString('en-US'), 24, 72);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = PALETTE.muted;
+    ctx.font = `600 18px ${FONT}`;
+    ctx.fillText(`BALL ${Math.max(ballNumber, 1)} / ${BALLS_PER_GAME}`, FIELD.width - 24, 34);
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = `700 26px ${FONT}`;
+    ctx.fillText(`BEST ${Math.max(best, state.score).toLocaleString('en-US')}`, FIELD.width - 24, 68);
+
+    // Ball-save light.
+    if (state.saveTimer > 0) {
+      ctx.fillStyle = '#22c55e';
+      ctx.font = `700 20px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`BALL SAVE ${Math.ceil(state.saveTimer)}`, FIELD.width / 2, 44);
+    }
+    // Plunger power meter while charging.
+    const laneBall = state.balls.find((ball) => ball.inLane);
+    if (laneBall && state.plungerCharge > 0) {
+      const x = 868;
+      const top = 920;
+      const height = 220;
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      roundRect(ctx, x, top, 14, height, 7);
+      ctx.fill();
+      ctx.fillStyle = PALETTE.gold;
+      const fill = state.plungerCharge * height;
+      roundRect(ctx, x, top + height - fill, 14, fill, 7);
+      ctx.fill();
+    }
+    // The message banner.
+    if (state.message !== '') {
+      ctx.font = `700 34px ${FONT}`;
+      const width = ctx.measureText(state.message).width + 48;
+      ctx.fillStyle = 'rgba(7, 10, 22, 0.85)';
+      roundRect(ctx, FIELD.width / 2 - width / 2, 600, width, 58, 12);
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.gold;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.gold;
+      ctx.textAlign = 'center';
+      ctx.fillText(state.message, FIELD.width / 2, 640);
+    }
+  }
+
+  function drawOverlay(title, lines, accent) {
+    ctx.fillStyle = 'rgba(7, 10, 22, 0.72)';
+    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = accent;
+    ctx.font = `700 84px ${FONT}`;
+    ctx.fillText(title, FIELD.width / 2, 560);
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = `400 26px ${FONT}`;
+    lines.forEach((line, i) => {
+      ctx.fillText(line, FIELD.width / 2, 630 + i * 40);
+    });
+  }
+
+  function draw(state, screen, best) {
+    fit();
+    drawBackdrop();
+    drawTable(state);
+    drawRamp(state);
+    drawLanes(state);
+    drawBumpers(state);
+    drawSlings();
+    drawTargets(state);
+    drawFlippers(state);
+    drawBalls(state);
+    drawHud(state, best);
+    if (screen === SCREEN_TITLE) {
+      drawOverlay('NEON COMET', [
+        'A pinball table among the stars.',
+        'Left / Right arrows or Z and / to flip — or tap each side.',
+        'Hold SPACE to charge the plunger, release to launch.',
+        'Light C-O-M for multiball. Ride the ramp. Clear the targets.',
+        'Press SPACE or click to start.',
+      ], PALETTE.rail);
+    } else if (screen === SCREEN_PAUSED) {
+      drawOverlay('PAUSED', ['Press P or SPACE to keep playing.'], PALETTE.text);
+    } else if (screen === SCREEN_OVER) {
+      drawOverlay('GAME OVER', [
+        `Final score: ${state.score.toLocaleString('en-US')}`,
+        `Best: ${Math.max(best, state.score).toLocaleString('en-US')}`,
+        'Press SPACE or click to play again.',
+      ], PALETTE.danger);
+    }
+  }
+
+  return { draw };
+}
+
+// ---- input.js ----
+// Keyboard and pointer input for pinball. Flippers are held keys (left: ArrowLeft or Z,
+// right: ArrowRight or Slash; a pointer held on the left or right half of the table does
+// the same), so a flipper stays up while its key is held and drops when it is released.
+// One-shot presses (launch the plunger, start or restart, pause) are queued as bit flags
+// and taken once by the loop, so a press between two frames is never lost or counted twice.
+
+const ACTION_CONFIRM = 1;
+const ACTION_PAUSE = 2;
+const ACTION_LAUNCH = 4;
+
+const LEFT_KEYS = new Set(['ArrowLeft', 'KeyZ']);
+const RIGHT_KEYS = new Set(['ArrowRight', 'Slash']);
+const CONFIRM_KEYS = new Set(['Enter']);
+const PLUNGER_KEYS = new Set(['Space']);
+const PAUSE_KEYS = new Set(['KeyP', 'Escape']);
+
+function createInput(target) {
+  let leftHeld = false;
+  let rightHeld = false;
+  let plungerHeld = false;
+  let actions = 0;
+  const pointers = new Map();
+
+  function pressLeft() {
+    leftHeld = true;
+  }
+  function releaseLeft() {
+    leftHeld = false;
+  }
+  function pressRight() {
+    rightHeld = true;
+  }
+  function releaseRight() {
+    rightHeld = false;
+  }
+
+  window.addEventListener('keydown', (event) => {
+    if (LEFT_KEYS.has(event.code)) pressLeft();
+    else if (RIGHT_KEYS.has(event.code)) pressRight();
+    else if (PLUNGER_KEYS.has(event.code)) {
+      if (!event.repeat) plungerHeld = true;
+    } else if (CONFIRM_KEYS.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_CONFIRM;
+    } else if (PAUSE_KEYS.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_PAUSE;
+    } else return;
+    event.preventDefault();
+  });
+  window.addEventListener('keyup', (event) => {
+    if (LEFT_KEYS.has(event.code)) releaseLeft();
+    else if (RIGHT_KEYS.has(event.code)) releaseRight();
+    else if (PLUNGER_KEYS.has(event.code)) {
+      plungerHeld = false;
+      actions |= ACTION_LAUNCH;
+    }
+  });
+  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
+  window.addEventListener('blur', () => {
+    leftHeld = false;
+    rightHeld = false;
+    plungerHeld = false;
+    pointers.clear();
+  });
+
+  function pointerSide(event) {
+    const rect = target.getBoundingClientRect();
+    return event.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
+  }
+  target.addEventListener('pointerdown', (event) => {
+    const side = pointerSide(event);
+    pointers.set(event.pointerId, side);
+    if (side === 'left') pressLeft();
+    else pressRight();
+    // A tap also starts the game from the title or game-over screen.
+    actions |= ACTION_CONFIRM;
+    event.preventDefault();
+  });
+  function pointerUp(event) {
+    const side = pointers.get(event.pointerId);
+    if (side === undefined) return;
+    pointers.delete(event.pointerId);
+    if (side === 'left' && ![...pointers.values()].includes('left')) releaseLeft();
+    if (side === 'right' && ![...pointers.values()].includes('right')) releaseRight();
+  }
+  target.addEventListener('pointerup', pointerUp);
+  target.addEventListener('pointercancel', pointerUp);
+
+  return {
+    /** Held flipper state, as { left, right, plunger }. */
+    held() {
+      return { left: leftHeld, right: rightHeld, plunger: plungerHeld };
+    },
+    /** The one-shot presses since the last call, as ACTION_* flags. */
+    takeActions() {
+      const taken = actions;
+      actions = 0;
+      return taken;
+    },
+  };
+}
+
+// ---- sound.js ----
+// Tiny synthesised sounds (WebAudio oscillators, no audio files and no network).
+// Everything is guarded: if audio is unavailable or the tab has had no gesture yet,
+// the game stays silent and nothing breaks.
+
+function createSound() {
+  let context = null;
+
+  function ensure() {
+    if (context !== null) return context;
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContext) return null;
+      context = new AudioContext();
+    } catch {
+      return null;
+    }
+    return context;
+  }
+
+  /** A short beep: frequency in Hz, length in seconds, kind of wave, quiet gain. */
+  function beep(frequency, seconds, kind, gainValue) {
+    const ctx = ensure();
+    if (ctx === null || ctx.state === 'suspended') return;
+    try {
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = kind;
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(gainValue, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + seconds);
+      oscillator.connect(gain);
+      gain.connect(ctx.destination);
+      oscillator.start();
+      oscillator.stop(ctx.currentTime + seconds);
+    } catch {
+      // Sound is garnish: never let it break the game.
+    }
+  }
+
+  return {
+    flipper() {
+      beep(220, 0.05, 'square', 0.03);
+    },
+    bumper() {
+      beep(660, 0.08, 'triangle', 0.06);
+    },
+    sling() {
+      beep(330, 0.06, 'square', 0.04);
+    },
+    lane() {
+      beep(880, 0.07, 'sine', 0.05);
+    },
+    ramp() {
+      beep(523, 0.09, 'sine', 0.05);
+      setTimeout(() => beep(784, 0.12, 'sine', 0.05), 70);
+    },
+    target() {
+      beep(440, 0.06, 'triangle', 0.05);
+    },
+    drain() {
+      beep(196, 0.25, 'sawtooth', 0.05);
+    },
+    launch() {
+      beep(392, 0.1, 'sine', 0.05);
+    },
+    multiball() {
+      [523, 659, 784, 1047].forEach((freq, i) => {
+        setTimeout(() => beep(freq, 0.12, 'triangle', 0.06), i * 80);
+      });
+    },
+  };
+}
+
+// ---- shots.js ----
+// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules
+// forward from a fresh world, steered by a simple autopilot, so the frame is what a real
+// game looks like and the same seed always gives the same frame.
+//   start: the title screen over a live table, a ball bouncing around behind it.
+//   play: a launched ball kept alive by the autopilot's flipper pulses.
+//   end: no flips at all, so the balls drain and the game ends.
+
+
+
+
+
+const START_SECONDS = 6;
+const PLAY_SECONDS = 24;
+const END_LIMIT_SECONDS = 300;
+
+/** Flip a flipper for a short pulse when a falling ball is just above it. */
+function autopilotControls(world, holdUntil) {
+  const controls = { left: false, right: false, plunger: false, launch: false };
+  const state = world.state;
+
+  const laneBall = state.balls.find((ball) => ball.inLane);
+  if (laneBall) {
+    if (state.plungerCharge >= 0.95) controls.launch = true;
+    else controls.plunger = true;
+    return controls;
+  }
+
+  for (const ball of state.balls) {
+    if (ball.onRamp >= 0 || ball.inLane) continue;
+    if (ball.vy <= 0 || ball.y < 1050 || ball.y > 1175) continue;
+    if (ball.x >= 280 && ball.x <= 460) holdUntil.left = state.elapsed + 0.09;
+    if (ball.x >= 440 && ball.x <= 620) holdUntil.right = state.elapsed + 0.09;
+  }
+  controls.left = state.elapsed < holdUntil.left;
+  controls.right = state.elapsed < holdUntil.right;
+  return controls;
+}
+
+/**
+ * Set `world` to the named scene (start, play or end; any other name is start) and return
+ * the screen to draw over it and the best score to show.
+ */
+function stageShot(name, world) {
+  world.reset();
+  const holdUntil = { left: 0, right: 0 };
+
+  if (name !== 'play' && name !== 'end') {
+    // Title: launch a ball and let it bounce around behind the title card.
+    for (let index = 0; index < START_SECONDS / STEP; index += 1) {
+      const controls = autopilotControls(world, holdUntil);
+      world.step(STEP, controls, true);
+    }
+    return { screen: SCREEN_TITLE, best: 0 };
+  }
+
+  if (name === 'end') {
+    // No flips: the balls drain and the game ends on its own.
+    for (let index = 0; index < END_LIMIT_SECONDS / STEP; index += 1) {
+      const state = world.state;
+      const laneBall = state.balls.find((ball) => ball.inLane);
+      const controls = laneBall
+        ? state.plungerCharge >= 0.95
+          ? { left: false, right: false, plunger: false, launch: true }
+          : { left: false, right: false, plunger: true, launch: false }
+        : { left: false, right: false, plunger: false, launch: false };
+      if (world.step(STEP, controls, false) & EVENT_OVER) break;
+    }
+    return { screen: SCREEN_OVER, best: world.state.score };
+  }
+
+  // Play: keep the ball alive with the autopilot until the scene has scored.
+  for (let index = 0; index < PLAY_SECONDS / STEP; index += 1) {
+    world.step(STEP, autopilotControls(world, holdUntil), false);
+    if (world.state.score >= 600) break;
+  }
+  const over = world.state.balls.length === 0 && world.state.reserve === 0;
+  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+}
+
+// ---- main.js ----
+// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
+// steps (several in a slow frame, none in a fast one), and the renderer paints what is
+// there. The game moves between four screens: title, play, paused and game over.
+//
+// ?seed=N fixes the random pattern. ?shot=start|play|end (with &seed=N) stages that scene
+// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
+
+
+
+
+
+
+
+
+/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
+const MAX_FRAME = 0.25;
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+
+const canvas = document.getElementById('game');
+const status = document.getElementById('status');
+const world = createWorld(createRandom(seed));
+const renderer = createRenderer(canvas);
+const sound = createSound();
+
+function readBest() {
+  try {
+    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveBest(value) {
+  try {
+    window.localStorage.setItem(BEST_KEY, String(value));
+  } catch {
+    // Storage can be off (private windows): the best score then lasts this visit only.
+  }
+}
+
+function runShot(name) {
+  const scene = stageShot(name, world);
+  let painted = 0;
+  function paint() {
+    renderer.draw(world.state, scene.screen, scene.best);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+function runGame() {
+  const input = createInput(canvas);
+  let screen = SCREEN_TITLE;
+  let best = readBest();
+  let accumulator = 0;
+  let last = performance.now();
+
+  function announce(message) {
+    status.textContent = message;
+  }
+
+  function startGame() {
+    world.reset();
+    accumulator = 0;
+    screen = SCREEN_PLAY;
+    announce('Playing. Three balls. Light C-O-M for multiball.');
+  }
+
+  function endGame() {
+    screen = SCREEN_OVER;
+    if (world.state.score > best) {
+      best = world.state.score;
+      saveBest(best);
+    }
+    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+  }
+
+  function handleActions(actions) {
+    // Space (the plunger release) also starts the game from the title or game-over screen.
+    const start = actions & (ACTION_CONFIRM | ACTION_LAUNCH);
+    if (start && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
+    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Paused.');
+    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+      screen = SCREEN_PLAY;
+      announce('Playing.');
+    }
+  }
+
+  function playEvents(events) {
+    if (events & EVENT_BUMPER) sound.bumper();
+    if (events & EVENT_SLING) sound.sling();
+    if (events & EVENT_LANE) sound.lane();
+    if (events & EVENT_RAMP) sound.ramp();
+    if (events & EVENT_TARGET) sound.target();
+    if (events & EVENT_DRAIN) sound.drain();
+    if (events & EVENT_LAUNCH) sound.launch();
+    if (events & EVENT_MULTIBALL) {
+      sound.multiball();
+      announce('Multiball!');
+    }
+    if (events & EVENT_BONUS) announce(world.state.message);
+    if (events & EVENT_SAVE) announce('Ball saved!');
+  }
+
+  function step(actions) {
+    if (screen === SCREEN_TITLE) {
+      // The title screen's backdrop: a ball bounces around the table on its own.
+      const laneBall = world.state.balls.find((ball) => ball.inLane);
+      const controls = laneBall
+        ? world.state.plungerCharge >= 0.9
+          ? { left: false, right: false, plunger: false, launch: true }
+          : { left: false, right: false, plunger: true, launch: false }
+        : { left: false, right: false, plunger: false, launch: false };
+      world.step(STEP, controls, true);
+      return;
+    }
+    const held = input.held();
+    const events = world.step(
+      STEP,
+      { left: held.left, right: held.right, plunger: held.plunger, launch: Boolean(actions & ACTION_LAUNCH) },
+      false,
+    );
+    playEvents(events);
+    if (events & EVENT_OVER) endGame();
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    last = now;
+    // One read of the one-shot presses per frame: handleActions and step share them,
+    // so a plunger release is never eaten before the world sees it.
+    const actions = input.takeActions();
+    handleActions(actions);
+    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
+      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
+        step(actions);
+        accumulator -= STEP;
+      }
+    } else {
+      accumulator = 0;
+    }
+    renderer.draw(world.state, screen, best);
+  }
+
+  // Leaving the tab pauses a running game rather than letting the ball drain unseen.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Paused.');
+    }
+  });
+
+  announce('Neon Comet Pinball. Press Space or click to start.');
+  requestAnimationFrame(frame);
+}
+
+if (shot) runShot(shot);
+else runGame();
+
+</script>
+</body>
+</html>
