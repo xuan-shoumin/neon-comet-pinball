@@ -1512,14 +1512,20 @@ function runGame() {
   function handleActions(actions) {
     // Space (the plunger release) also starts the game from the title or game-over screen.
     const start = actions & (ACTION_CONFIRM | ACTION_LAUNCH);
-    if (start && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
+    if (start && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
+      startGame();
+      // The press that started the game must not also fire the first ball: the
+      // ball waits in the lane until the player launches it on purpose.
+      return actions & ~(ACTION_CONFIRM | ACTION_LAUNCH);
+    }
+    if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
       announce('Paused.');
     } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
       screen = SCREEN_PLAY;
       announce('Playing.');
     }
+    return actions;
   }
 
   function playEvents(events) {
@@ -1568,12 +1574,14 @@ function runGame() {
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     // One read of the one-shot presses per frame: handleActions and step share them,
-    // so a plunger release is never eaten before the world sees it.
+    // so a plunger release is never eaten before the world sees it. handleActions
+    // returns what step should see: the press that started a new game is stripped,
+    // so it cannot also fire the first ball.
     const actions = input.takeActions();
-    handleActions(actions);
+    const stepActions = handleActions(actions);
     if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
       while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step(actions);
+        step(stepActions);
         accumulator -= STEP;
       }
     } else {
